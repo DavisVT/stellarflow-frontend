@@ -55,6 +55,8 @@ export function useSocket(options: UseSocketOptions = {}): UseSocketReturn {
   );
   const manuallyDisconnectedRef = useRef(false);
   const pageVisibleRef = useRef(true);
+  const pendingUpdatesRef = useRef<(PriceData | Partial<PriceData>)[]>([]);
+  const flushIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // Refs keep options fresh inside callbacks without triggering re-renders or
   // causing `connect` to be recreated on every tick.
@@ -119,17 +121,7 @@ export function useSocket(options: UseSocketOptions = {}): UseSocketReturn {
             message.type === "price_update" ||
             message.type === "delta_update"
           ) {
-            if (message.type === "delta_update" && message.assetId) {
-              // Functional updater — reads current state without it becoming a
-              // dependency of this callback.
-              setLastUpdate((prev: PriceData | null) =>
-                prev
-                  ? { ...prev, ...(message.data as PriceData) }
-                  : (message.data as PriceData),
-              );
-            } else {
-              setLastUpdate(message.data as PriceData);
-            }
+            pendingUpdatesRef.current.push(message.data);
           }
         } catch (err) {
           console.error("Failed to parse WebSocket message:", err);
@@ -216,8 +208,27 @@ export function useSocket(options: UseSocketOptions = {}): UseSocketReturn {
   // effect only runs once on mount and once on unmount — never on data ticks.
   useEffect(() => {
     connect();
+    
+    // Set up flush interval
+    flushIntervalRef.current = setInterval(() => {
+      if (pendingUpdatesRef.current.length > 0) {
+        setLastUpdate((prev) => {
+          let updated = prev;
+          for (const update of pendingUpdatesRef.current) {
+            updated = updated ? { ...updated, ...update } : (update as PriceData);
+          }
+          return updated;
+        });
+        pendingUpdatesRef.current = [];
+      }
+    }, 350);
+    
     return () => {
       disconnect();
+      if (flushIntervalRef.current) {
+        clearInterval(flushIntervalRef.current);
+        flushIntervalRef.current = null;
+      }
     };
   }, [connect, disconnect]);
 
@@ -227,6 +238,10 @@ export function useSocket(options: UseSocketOptions = {}): UseSocketReturn {
     return () => {
       if (reconnectTimeoutRef.current) {
         clearTimeout(reconnectTimeoutRef.current);
+      }
+      if (flushIntervalRef.current) {
+        clearInterval(flushIntervalRef.current);
+        flushIntervalRef.current = null;
       }
       if (wsRef.current) {
         wsRef.current.close(1000, "Component unmount");
